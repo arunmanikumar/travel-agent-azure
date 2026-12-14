@@ -1,0 +1,23 @@
+# Dependencies
+/node_modules/
+
+# Build output and caches
+/dist/
+/out-tsc/
+/.angular/
+/tmp/
+/coverage/
+
+# Logs
+npm-debug.log*
+yarn-error.log*
+
+# Editors and OS
+/.idea/
+/.vscode/*
+!/.vscode/extensions.json
+.DS_Store
+
+# Local environment files, if you add any
+.env
+.env.*
