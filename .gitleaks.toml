@@ -1,0 +1,8 @@
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Azure built-in role definition IDs are public, not secrets"
+regexes = [
+  '''4633458b-17de-408a-b874-0445c86b69e6''',
+]
