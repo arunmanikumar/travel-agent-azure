@@ -1,0 +1,39 @@
+# Azure version of the Phase 2 travel agent.
+#   pip install -r requirements.txt
+#
+# boto3, langchain-aws and anthropic are gone: nothing imports them now.
+#
+# Lower bounds rather than exact pins: the 2024 pins in the migration guide
+# (langchain-openai==0.1.8, langchain-community==0.2.10) need langchain-core 0.2
+# and will not install next to a current langgraph. Once everything runs,
+# record the exact versions with `pip freeze > requirements.lock`.
+
+# Orchestration
+langgraph
+langchain-core
+langchain-openai>=0.3
+langchain-community>=0.3
+langchain-text-splitters
+langsmith
+
+# Azure services
+azure-search-documents>=11.4
+azure-cosmos>=4.7
+azure-ai-contentsafety>=1.0
+azure-identity
+
+# API layer
+fastapi
+uvicorn[standard]
+python-dotenv
+
+# Policy ingestion
+pypdf
+
+# Tools (weather, currency) and the Streamlit UI
+requests
+streamlit
+
+# Tests
+pytest
+httpx

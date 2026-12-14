@@ -1,0 +1,14 @@
+.env
+.env.*
+*.log
+__pycache__/
+.pytest_cache/
+.venv/
+venv/
+ui/node_modules/
+ui/dist/
+ui/.angular/
+*.zip
+*.pdf
+.DS_Store
+azure-pipelines-old.yml

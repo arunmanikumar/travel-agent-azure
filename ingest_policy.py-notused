@@ -1,0 +1,115 @@
+"""Load the travel policy PDF into Azure AI Search. Run once (and after policy updates).
+
+    python ingest_policy.py path/to/travel_policy.pdf
+    python ingest_policy.py path/to/travel_policy.pdf --recreate   # drop the index first
+    python ingest_policy.py path/to/travel_policy.pdf --verify "international hotel cap"
+
+Bedrock Knowledge Bases did the chunking and embedding for you; on Azure AI
+Search that step is yours. Chunk IDs are deterministic, so re-running updates
+the existing chunks instead of adding duplicates.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import sys
+from pathlib import Path
+
+from dotenv import load_dotenv
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from pypdf import PdfReader
+
+import policy_store
+
+CHUNK_SIZE = 1000  # characters
+CHUNK_OVERLAP = 150
+BATCH_SIZE = 50
+
+
+def load_chunks(pdf_path: Path) -> tuple[list[str], list[dict], list[str]]:
+    """Split the PDF page by page so every chunk keeps its page number."""
+    splitter = RecursiveCharacterTextSplitter(
+        chunk_size=CHUNK_SIZE, chunk_overlap=CHUNK_OVERLAP
+    )
+    # Azure AI Search keys allow only letters, digits, underscore, dash, equals.
+    slug = re.sub(r"[^A-Za-z0-9_-]", "-", pdf_path.stem)
+
+    texts: list[str] = []
+    metadatas: list[dict] = []
+    ids: list[str] = []
+    for page_number, page in enumerate(PdfReader(str(pdf_path)).pages, start=1):
+        page_text = (page.extract_text() or "").strip()
+        if not page_text:
+            continue
+        for chunk_number, chunk in enumerate(splitter.split_text(page_text), start=1):
+            texts.append(chunk)
+            metadatas.append({"source": pdf_path.name, "page": page_number})
+            ids.append(f"{slug}-p{page_number}-c{chunk_number}")
+    return texts, metadatas, ids
+
+
+def drop_index() -> None:
+    from azure.core.credentials import AzureKeyCredential
+    from azure.core.exceptions import ResourceNotFoundError
+    from azure.search.documents.indexes import SearchIndexClient
+
+    client = SearchIndexClient(
+        endpoint=os.environ["AZURE_SEARCH_ENDPOINT"],
+        credential=AzureKeyCredential(os.environ["AZURE_SEARCH_API_KEY"]),
+    )
+    try:
+        client.delete_index(policy_store.index_name())
+        print(f"Dropped index '{policy_store.index_name()}'")
+    except ResourceNotFoundError:
+        print(f"Index '{policy_store.index_name()}' did not exist, nothing to drop")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("pdf", type=Path, help="Path to the travel policy PDF")
+    parser.add_argument(
+        "--recreate",
+        action="store_true",
+        help="Delete the index first (needed if it was created with a different schema)",
+    )
+    parser.add_argument(
+        "--verify", metavar="QUERY", help="Run a test search after ingestion"
+    )
+    args = parser.parse_args()
+
+    load_dotenv()  # policy_store reads its settings on first use, so this is early enough
+
+    if not args.pdf.is_file():
+        print(f"File not found: {args.pdf}", file=sys.stderr)
+        return 1
+
+    texts, metadatas, ids = load_chunks(args.pdf)
+    if not texts:
+        print(
+            "No text extracted. If this PDF is a scan, it needs OCR first.",
+            file=sys.stderr,
+        )
+        return 1
+    print(f"{args.pdf.name}: {len(texts)} chunks")
+
+    if args.recreate:
+        drop_index()
+
+    store = policy_store.get_vector_store()  # creates the index if it is missing
+    for start in range(0, len(texts), BATCH_SIZE):
+        end = start + BATCH_SIZE
+        store.add_texts(texts[start:end], metadatas[start:end], ids=ids[start:end])
+        print(f"  uploaded {min(end, len(texts))}/{len(texts)}")
+    print(f"Done. Index: '{policy_store.index_name()}'")
+
+    if args.verify:
+        # New documents can take a second or two to become searchable.
+        print(f"\nTest search: {args.verify!r}\n")
+        docs = policy_store.search_policy(args.verify, k=3)
+        print(policy_store.format_policy_context(docs) or "No results.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,164 @@
+# CI/CD for the travel agent on Azure Container Apps.
+#
+#   PR to main  -> Test stage only (tests, secret scan, dependency audit, Bicep lint)
+#   push to main -> Test -> Build (image + vulnerability scan) -> Deploy (approval, smoke test, auto-rollback)
+#
+# One-time setup is in README-CICD.md (service connection, variables, environment approval).
+
+trigger:
+  branches:
+    include: [main]
+  paths:
+    exclude: ["*.md", "ui/**"]
+
+pr:
+  branches:
+    include: [main]
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  # ── set these once as pipeline variables (see README-CICD.md) ──
+  # azureServiceConnection  name of the Azure Resource Manager service connection
+  # acrName                 registry name, without .azurecr.io
+  # resourceGroup           rg-travel-agent-prod4
+  # containerAppName        the Container App name
+  - name: imageRepo
+    value: travel-agent
+  - name: imageTag
+    value: $(Build.BuildId)
+  - name: pythonVersion
+    value: "3.12"
+
+stages:
+# ───────────────────────────── 1. TEST ─────────────────────────────
+- stage: Test
+  displayName: Test and scan
+  jobs:
+  - job: test
+    steps:
+    - task: UsePythonVersion@0
+      inputs:
+        versionSpec: $(pythonVersion)
+
+    - script: |
+        python -m pip install --upgrade pip
+        pip install -r requirements.txt pytest pytest-cov pip-audit
+      displayName: Install dependencies
+
+    # "live" tests call real Azure services, so CI skips them.
+    - script: |
+        python -m pytest -m "not live" -q \
+          --junitxml=test-results.xml \
+          --cov=. --cov-report=xml
+      displayName: Unit tests (fake LLM, no Azure calls)
+
+    - task: PublishTestResults@2
+      condition: always()
+      inputs:
+        testResultsFiles: test-results.xml
+        testRunTitle: Unit tests
+
+    - task: PublishCodeCoverageResults@2
+      condition: always()
+      inputs:
+        summaryFileLocation: coverage.xml
+
+    # Fails the build if a key or secret was committed.
+    - script: |
+        docker run --rm -v "$(Build.SourcesDirectory):/repo" \
+          zricethezav/gitleaks:latest detect --source /repo --no-git --redact --exit-code 1
+      displayName: Secret scan (gitleaks)
+
+    # Reports known-vulnerable packages. Warning only at first; remove continueOnError to enforce.
+    - script: pip-audit -r requirements.txt
+      displayName: Dependency audit (pip-audit)
+      continueOnError: true
+
+    - script: |
+        if [ -f infra/main.bicep ]; then az bicep build --file infra/main.bicep --stdout > /dev/null; fi
+      displayName: Bicep lint
+
+# ───────────────────────────── 2. BUILD ────────────────────────────
+- stage: Build
+  displayName: Build and scan image
+  dependsOn: Test
+  condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+  jobs:
+  - job: build
+    steps:
+    # ACR Tasks is blocked on this subscription, so the image is built on the agent with Docker.
+    - task: AzureCLI@2
+      displayName: Build and push image
+      inputs:
+        azureSubscription: $(azureServiceConnection)
+        scriptType: bash
+        scriptLocation: inlineScript
+        inlineScript: |
+          set -euo pipefail
+          IMAGE=$(acrName).azurecr.io/$(imageRepo)
+          az acr login --name $(acrName)
+          docker build --platform linux/amd64 \
+            --label git.sha=$(Build.SourceVersion) \
+            -t $IMAGE:$(imageTag) -t $IMAGE:$(Build.SourceVersion) .
+          docker push $IMAGE:$(imageTag)
+          docker push $IMAGE:$(Build.SourceVersion)
+
+    # Reports HIGH and CRITICAL vulnerabilities that have a fix. Warning only at first.
+    - script: |
+        docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+          aquasec/trivy:latest image --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 \
+          $(acrName).azurecr.io/$(imageRepo):$(imageTag)
+      displayName: Image scan (trivy)
+      continueOnError: true
+
+# ───────────────────────────── 3. DEPLOY ───────────────────────────
+- stage: Deploy
+  displayName: Deploy to Container Apps
+  dependsOn: Build
+  condition: succeeded()
+  jobs:
+  # "environment" is where the manual approval is configured (README-CICD.md, step 4).
+  - deployment: deploy
+    environment: travel-agent-prod
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - checkout: self
+
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: $(pythonVersion)
+
+          - task: AzureCLI@2
+            displayName: Deploy, smoke test, roll back on failure
+            inputs:
+              azureSubscription: $(azureServiceConnection)
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                set -uo pipefail
+                APP=$(containerAppName); RG=$(resourceGroup)
+                NEW=$(acrName).azurecr.io/$(imageRepo):$(imageTag)
+
+                # Remember what is running now, so a bad deploy can be undone.
+                PREV=$(az containerapp show -g $RG -n $APP \
+                  --query "properties.template.containers[0].image" -o tsv)
+                echo "previous image: $PREV"
+                echo "new image:      $NEW"
+
+                az containerapp update -g $RG -n $APP --image $NEW \
+                  --set-env-vars AGENT_MODE=agents APP_VERSION=$(imageTag) --output none || DEPLOY_FAILED=1
+
+                URL=https://$(az containerapp show -g $RG -n $APP \
+                  --query properties.configuration.ingress.fqdn -o tsv)
+
+                if [ -z "${DEPLOY_FAILED:-}" ] && python scripts/smoke_test.py --url "$URL"; then
+                  echo "Smoke test passed. Deployed $NEW"
+                else
+                  echo "##vso[task.logissue type=error]Deploy or smoke test failed. Rolling back to $PREV"
+                  az containerapp update -g $RG -n $APP --image "$PREV" --output none
+                  exit 1
+                fi
