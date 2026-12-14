@@ -1,0 +1,167 @@
+# CI/CD for the travel agent on Azure Container Apps (GitHub Actions).
+#
+#   Pull request to main -> test job only
+#   Push to main         -> test -> build (image + scan) -> deploy (approval, smoke test, auto-rollback)
+#
+# Azure login uses OIDC (workload identity): no Azure password or key is stored in GitHub.
+# One-time setup is in README-GITHUB-CICD.md.
+
+name: ci-cd
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+    paths-ignore: ["**.md", "ui/**"]
+
+permissions:
+  contents: read
+
+env:
+  IMAGE_REPO: travel-agent
+  PYTHON_VERSION: "3.12"
+
+jobs:
+  # ───────────────────────────── 1. TEST ─────────────────────────────
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # gitleaks scans history too
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pytest pytest-cov pip-audit
+
+      # "live" tests call real Azure services, so CI skips them.
+      - name: Unit tests (fake LLM, no Azure calls)
+        run: python -m pytest -m "not live" -q --junitxml=test-results.xml --cov=. --cov-report=xml
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results
+          path: |
+            test-results.xml
+            coverage.xml
+
+      # Fails the build if a key or secret was committed.
+      - name: Secret scan (gitleaks)
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE:/repo" \
+            zricethezav/gitleaks:latest detect --source /repo --redact --exit-code 1
+
+      # Reports known-vulnerable packages. Warning only at first.
+      - name: Dependency audit (pip-audit)
+        continue-on-error: true
+        run: pip-audit -r requirements.txt
+
+      - name: Bicep lint
+        run: |
+          if [ -f infra/main.bicep ]; then az bicep build --file infra/main.bicep --stdout > /dev/null; fi
+
+  # ───────────────────────────── 2. BUILD ────────────────────────────
+  build:
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write   # needed for Azure OIDC login
+      contents: read
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Build and push image
+        id: meta
+        env:
+          ACR_NAME: ${{ vars.ACR_NAME }}
+        run: |
+          set -euo pipefail
+          IMAGE=$ACR_NAME.azurecr.io/$IMAGE_REPO
+          TAG=${{ github.run_number }}
+          az acr login --name "$ACR_NAME"
+          # ACR Tasks is blocked on this subscription, so the image is built on the runner.
+          docker build --platform linux/amd64 \
+            --label git.sha=${{ github.sha }} \
+            -t "$IMAGE:$TAG" -t "$IMAGE:${{ github.sha }}" .
+          docker push "$IMAGE:$TAG"
+          docker push "$IMAGE:${{ github.sha }}"
+          echo "image=$IMAGE:$TAG" >> "$GITHUB_OUTPUT"
+
+      # Reports HIGH and CRITICAL vulnerabilities that have a fix. Warning only at first.
+      - name: Image scan (trivy)
+        continue-on-error: true
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+            aquasec/trivy:latest image --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 \
+            "${{ steps.meta.outputs.image }}"
+
+  # ───────────────────────────── 3. DEPLOY ───────────────────────────
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    # The approval is configured on this environment (README-GITHUB-CICD.md, step 5).
+    environment: travel-agent-prod
+    concurrency:
+      group: deploy-travel-agent
+      cancel-in-progress: false   # never cancel a deploy halfway
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Deploy, smoke test, roll back on failure
+        env:
+          RG: ${{ vars.RESOURCE_GROUP }}
+          APP: ${{ vars.CONTAINER_APP_NAME }}
+          NEW_IMAGE: ${{ needs.build.outputs.image }}
+        run: |
+          set -uo pipefail
+
+          # Remember what is running now, so a bad deploy can be undone.
+          PREV=$(az containerapp show -g "$RG" -n "$APP" \
+            --query "properties.template.containers[0].image" -o tsv)
+          echo "previous image: $PREV"
+          echo "new image:      $NEW_IMAGE"
+
+          az containerapp update -g "$RG" -n "$APP" --image "$NEW_IMAGE" \
+            --set-env-vars AGENT_MODE=agents APP_VERSION=${{ github.run_number }} --output none || DEPLOY_FAILED=1
+
+          URL=https://$(az containerapp show -g "$RG" -n "$APP" \
+            --query properties.configuration.ingress.fqdn -o tsv)
+
+          if [ -z "${DEPLOY_FAILED:-}" ] && python scripts/smoke_test.py --url "$URL"; then
+            echo "Smoke test passed. Deployed $NEW_IMAGE"
+          else
+            echo "::error::Deploy or smoke test failed. Rolling back to $PREV"
+            az containerapp update -g "$RG" -n "$APP" --image "$PREV" --output none
+            exit 1
+          fi
